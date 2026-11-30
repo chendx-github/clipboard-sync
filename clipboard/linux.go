@@ -24,6 +24,14 @@ type linuxClipboard struct {
 	backend      linuxBackend
 	fileFormat   string
 	last         string
+	// nativeFormats caches the clipboard targets of the last read so the update
+	// message can advertise what the source actually had.
+	nativeFormats []string
+}
+
+// NativeFormats implements clipboard.NativeFormatReporter.
+func (c *linuxClipboard) NativeFormats() []string {
+	return append([]string(nil), c.nativeFormats...)
 }
 
 type linuxBackend int
@@ -188,6 +196,16 @@ func detectLinuxBackend() (linuxBackend, error) {
 		return backendXclip, nil
 	}
 	return 0, fmt.Errorf("x11 clipboard backend requires xclip")
+}
+
+func splitClipboardTargets(payload string) []string {
+	fields := strings.FieldsFunc(payload, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == '\t' || r == ' '
+	})
+	if len(fields) > 64 {
+		fields = fields[:64]
+	}
+	return fields
 }
 
 func shouldUseWayland(sessionType string, waylandDisplay string) bool {
@@ -445,6 +463,7 @@ func (c *linuxClipboard) detectClipboardKinds() (hasText bool, hasImage bool) {
 			return true, false
 		}
 		mimeText := string(mimeTypes)
+		c.nativeFormats = splitClipboardTargets(mimeText)
 		return strings.Contains(mimeText, "text/plain") || strings.Contains(mimeText, "UTF8_STRING") || strings.Contains(mimeText, "STRING"),
 			strings.Contains(mimeText, "image/png") || strings.Contains(mimeText, "image/bmp")
 	}
@@ -453,6 +472,7 @@ func (c *linuxClipboard) detectClipboardKinds() (hasText bool, hasImage bool) {
 		return true, false
 	}
 	targets := string(out)
+	c.nativeFormats = splitClipboardTargets(targets)
 	return strings.Contains(targets, "text/plain") || strings.Contains(targets, "UTF8_STRING") || strings.Contains(targets, "STRING"),
 		strings.Contains(targets, "image/png") || strings.Contains(targets, "image/bmp")
 }

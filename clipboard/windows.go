@@ -41,36 +41,38 @@ const (
 )
 
 var (
-	user32                  = windows.NewLazySystemDLL("user32.dll")
-	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
-	shell32                 = windows.NewLazySystemDLL("shell32.dll")
-	procOpenClipboard       = user32.NewProc("OpenClipboard")
-	procCloseClipboard      = user32.NewProc("CloseClipboard")
-	procEmptyClipboard      = user32.NewProc("EmptyClipboard")
-	procEnumClipboardFmt    = user32.NewProc("EnumClipboardFormats")
-	procGetClipboardData    = user32.NewProc("GetClipboardData")
-	procGetClipboardFmtName = user32.NewProc("GetClipboardFormatNameW")
-	procGetClipboardSeq     = user32.NewProc("GetClipboardSequenceNumber")
-	procSetClipboardData    = user32.NewProc("SetClipboardData")
-	procIsClipboardFormat   = user32.NewProc("IsClipboardFormatAvailable")
-	procAddClipboardFormat  = user32.NewProc("RegisterClipboardFormatW")
-	procAddClipboardListen  = user32.NewProc("AddClipboardFormatListener")
-	procCreateWindowEx      = user32.NewProc("CreateWindowExW")
-	procDefWindowProc       = user32.NewProc("DefWindowProcW")
-	procDispatchMessage     = user32.NewProc("DispatchMessageW")
-	procGetMessage          = user32.NewProc("GetMessageW")
-	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
-	procRegisterClassEx     = user32.NewProc("RegisterClassExW")
-	procTranslateMessage    = user32.NewProc("TranslateMessage")
-	procGlobalAlloc         = kernel32.NewProc("GlobalAlloc")
-	procGlobalLock          = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
-	procGlobalSize          = kernel32.NewProc("GlobalSize")
-	procGetModuleHandle     = kernel32.NewProc("GetModuleHandleW")
-	procDragQueryFile       = shell32.NewProc("DragQueryFileW")
-	remoteFormatOnce        sync.Once
-	remoteClipboardFormatID uint32
-	pngFormatID             uint32
+	user32                     = windows.NewLazySystemDLL("user32.dll")
+	kernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	shell32                    = windows.NewLazySystemDLL("shell32.dll")
+	procOpenClipboard          = user32.NewProc("OpenClipboard")
+	procCloseClipboard         = user32.NewProc("CloseClipboard")
+	procEmptyClipboard         = user32.NewProc("EmptyClipboard")
+	procEnumClipboardFmt       = user32.NewProc("EnumClipboardFormats")
+	procGetClipboardData       = user32.NewProc("GetClipboardData")
+	procGetClipboardFmtName    = user32.NewProc("GetClipboardFormatNameW")
+	procGetClipboardSeq        = user32.NewProc("GetClipboardSequenceNumber")
+	procSetClipboardData       = user32.NewProc("SetClipboardData")
+	procIsClipboardFormat      = user32.NewProc("IsClipboardFormatAvailable")
+	procAddClipboardFormat     = user32.NewProc("RegisterClipboardFormatW")
+	procEnumClipboardFormats   = user32.NewProc("EnumClipboardFormats")
+	procGetClipboardFormatName = user32.NewProc("GetClipboardFormatNameW")
+	procAddClipboardListen     = user32.NewProc("AddClipboardFormatListener")
+	procCreateWindowEx         = user32.NewProc("CreateWindowExW")
+	procDefWindowProc          = user32.NewProc("DefWindowProcW")
+	procDispatchMessage        = user32.NewProc("DispatchMessageW")
+	procGetMessage             = user32.NewProc("GetMessageW")
+	procPostQuitMessage        = user32.NewProc("PostQuitMessage")
+	procRegisterClassEx        = user32.NewProc("RegisterClassExW")
+	procTranslateMessage       = user32.NewProc("TranslateMessage")
+	procGlobalAlloc            = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock             = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock           = kernel32.NewProc("GlobalUnlock")
+	procGlobalSize             = kernel32.NewProc("GlobalSize")
+	procGetModuleHandle        = kernel32.NewProc("GetModuleHandleW")
+	procDragQueryFile          = shell32.NewProc("DragQueryFileW")
+	remoteFormatOnce           sync.Once
+	remoteClipboardFormatID    uint32
+	pngFormatID                uint32
 	// Windows clipboard-monitor control formats (see writeMonitorExclusionFormats).
 	excludeMonitorFormatID uint32
 	canIncludeHistoryID    uint32
@@ -102,6 +104,10 @@ type windowsClipboard struct {
 	// text/files/images. Remote content is held back for a short grace period
 	// after such a copy so the user can still paste what they just copied.
 	richSeenAt time.Time
+	// nativeFormats is the format-name list of the clipboard content last read.
+	// It is published with every update so the *receiver* can decide what it can
+	// represent, instead of the source silently dropping content.
+	nativeFormats []string
 }
 
 // richProtectionWindow bounds how long a locally copied rich object payload
@@ -222,14 +228,17 @@ func (c *windowsClipboard) Read() (Data, error) {
 			}
 		}
 	}
-	if clipboardHasRichPayload() {
-		// Never read these formats: pulling on PNG/DIB/metafiles makes the owning
-		// application render the object into us, which is slow and breaks its own
-		// copy/paste (e.g. copying a PowerPoint slide then pasting it).
+	// Enumerate format names first: cheap (no data rendering) and lets the whole
+	// group see what the source actually had.
+	c.nativeFormats = clipboardFormatNames()
+	richPayload := clipboardHasRichPayload()
+	if richPayload {
+		// Remember when a native object payload appeared; remote content is held
+		// back briefly so the user can still paste what they just copied.
 		c.richSeenAt = time.Now()
-		return finish(Data{Type: DataTypeOpaque, Fingerprint: "opaque:" + clipboardSequenceNumberString()}, nil)
+	} else {
+		c.richSeenAt = time.Time{}
 	}
-	c.richSeenAt = time.Time{}
 	if isClipboardFormatAvailable(cfHDrop) {
 		files, err := readFileDropList()
 		if err == nil && len(files) > 0 {
@@ -250,6 +259,12 @@ func (c *windowsClipboard) Read() (Data, error) {
 			data.Fingerprint = Fingerprint(data)
 			return finish(data, nil)
 		}
+	}
+	if richPayload {
+		// Only native object formats (a slide, an OLE object, ...). Do not pull
+		// them into a bitmap here: publish the descriptor and let each receiver
+		// decide (same OS may fetch it on paste; other OSes ignore it).
+		return finish(Data{Type: DataTypeRaw, NativeFormats: c.nativeFormats, Fingerprint: "raw:" + clipboardSequenceNumberString()}, nil)
 	}
 	dib, err := readClipboardImageRaw()
 	if err == nil && len(dib) > 0 {
@@ -626,6 +641,56 @@ func clipboardHasRichPayload() bool {
 		}
 	}
 	return false
+}
+
+// NativeFormats implements clipboard.NativeFormatReporter.
+func (c *windowsClipboard) NativeFormats() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.nativeFormats...)
+}
+
+// clipboardFormatNames lists the format names currently on the clipboard.
+// Callers must hold the clipboard open. No format data is rendered.
+func clipboardFormatNames() []string {
+	var names []string
+	format := uint32(0)
+	for i := 0; i < 256; i++ {
+		next, _, _ := procEnumClipboardFormats.Call(uintptr(format))
+		format = uint32(next)
+		if format == 0 {
+			break
+		}
+		names = append(names, clipboardFormatNameOf(format))
+	}
+	return names
+}
+
+func clipboardFormatNameOf(format uint32) string {
+	switch format {
+	case 1:
+		return "CF_TEXT"
+	case 2:
+		return "CF_BITMAP"
+	case 3:
+		return "CF_METAFILEPICT"
+	case 8:
+		return "CF_DIB"
+	case 13:
+		return "CF_UNICODETEXT"
+	case 15:
+		return "CF_HDROP"
+	case 17:
+		return "CF_DIBV5"
+	}
+	if format >= 0xC000 {
+		var buf [256]uint16
+		n, _, _ := procGetClipboardFormatName.Call(uintptr(format), uintptr(unsafe.Pointer(&buf[0])), 256)
+		if n > 0 {
+			return windows.UTF16ToString(buf[:int(n)])
+		}
+	}
+	return fmt.Sprintf("format_%d", format)
 }
 
 // LocalContentProtected implements clipboard.LocalContentGuard: it reports

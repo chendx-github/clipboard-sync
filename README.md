@@ -39,7 +39,9 @@
 - Linux FUSE 挂载异常后自动尝试恢复
 - Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆
 - Windows 单实例保护，避免重复启动两个 Agent 抢剪贴板
-- 本地剪贴板是 Office 幻灯片、OLE 对象、矢量图元等"对象"载荷时，不读取也不覆盖，并给出 45 秒保护窗口，避免远端内容冲掉刚复制的内容
+- 发送端不做格式过滤：文本、图片、文件照常发布，并附带该次复制实际包含的原生格式清单（`native_formats`）与来源系统（`os`）
+- 纯对象载荷（幻灯片、OLE 对象等）只发布元数据描述符，由接收端决定如何处理；本机剪贴板保持不动
+- 接收端负责过滤：跨系统无法还原的原生载荷直接忽略并记录日志，同系统留待粘贴时再取（见当前限制）
 - 默认仅输出错误日志，正常运行保持安静
 
 ## 快速开始
@@ -296,9 +298,9 @@ max_pending: 268435456   # 256 MiB；默认 64 MiB 在 1 MiB 分块快速传大�
 
 ### Windows 上从 PowerPoint 复制幻灯片后粘贴报错
 
-- 新版识别 **对象类** 剪贴板格式：`PowerPoint 12.0` / `PowerPoint 11.0` / `PowerPoint 12.0 Internal Slides` / `PowerPoint 12.0 Internal Theme` / `PowerPoint 12.0 Internal Color Scheme` / `PowerPoint 14.0 Slides Package` / `ActiveClipBoard` / `Art::GVML ClipFormat` / `Embed Source` / `Object Descriptor` / `EnhancedMetafile` / `METAFILEPICT`。命中时 Agent **既不读取也不覆盖**，避免强制 PowerPoint 把对象渲染进 Agent 进程，也避免远端内容冲掉刚复制的幻灯片。
-- 保护是**限时**的：从检测到该对象内容起 45 秒内跳过远端文本/图片/文件更新（日志 `keep local clipboard: rich application payload in use`），超过 45 秒后恢复正常同步，避免幻灯片长期占据剪贴板导致完全不同步。
-- `HTML Format` / `Rich Text Format` 只是普通文本的附带格式（浏览器、Word 复制文本时都有），**不会**触发保护，文本同步不受影响。
+- 复制幻灯片时剪贴板里是 **对象类** 格式（`PowerPoint 12.0 Internal Slides`、`PowerPoint 14.0 Slides Package`、`ActiveClipBoard`、`Art::GVML ClipFormat`、`Embed Source`、`Object Descriptor`、`EnhancedMetafile` …）。Agent 只发布一个**元数据描述符**（`type=raw` + `native_formats`），既不把对象渲染成图片，也不改动本机剪贴板 —— 所以本地复制/粘贴不受影响。
+- 接收端在 `applyRemoteRaw` 里做过滤：来源系统与本地不同（例如 Windows → Linux）就直接忽略并记录 `skip native payload: source platform differs`；同系统则记录 `native payload available from same-OS peer`，内容留待粘贴时再取（尚未实现，见[当前限制](#当前限制)）。
+- 只有当本机剪贴板里确实是一份**对象载荷**时，远端文本/图片/文件更新才会被短暂跳过（45 秒，日志 `keep local clipboard: rich application payload in use`），用来避免远端内容把刚复制的东西冲掉；`HTML Format` / `Rich Text Format` 这类普通文本附带格式**不会**触发保护。
 - 如果仍然报错，请先暂停第三方剪贴板管理器（CopyQ 等）再试：它们会接管剪贴板并把 Office 私有格式丢掉。
 
 ### 远程内容出现在剪贴板管理器/云剪贴板历史里
@@ -368,6 +370,7 @@ GOOS=windows GOARCH=amd64 go build -o agent.exe ./cmd/agent
 - 为保证文件管理器不被阻塞，`IStream` 单次读取上限为 1 MiB；超大文件会有多次往返，但不会再卡住 Explorer。
 - 传输依赖 NATS 的每客户端缓冲：`max_pending` 太小会在快速传大文件时丢块（现已有自动重试，但仍建议调大）。
 - 目标端本地剪贴板持有 Office/对象载荷时，其后 45 秒内的远端更新会被跳过（优先保护本地内容）；普通文本不受影响。
+- 纯对象载荷目前只同步"存在性与格式清单"（`type=raw`）：跨系统直接忽略，同系统尚未实现按需拉取内容（计划复用文件的分块请求机制，粘贴时再取）。
 - 剪贴板内容进入目标端剪贴板时会（Windows 上）标记为排除监视；Linux 侧剪贴板管理器没有对应协议，如需彻底屏蔽请在其排除规则里处理。
 - Linux 文件剪贴板只能同时发布一种 MIME 格式；同一台设备需要在 Dolphin 与 GNOME Files/Nautilus 之间切换使用时，必须修改 `clipboard_file_format` 并重启 Agent。
 

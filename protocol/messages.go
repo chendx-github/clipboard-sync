@@ -23,6 +23,12 @@ const (
 	TypeText  = "text"
 	TypeFile  = "file"
 	TypeImage = "image"
+	// TypeRaw carries the *metadata* of a native clipboard payload (e.g. a
+	// PowerPoint slide with its private formats) without any content. The
+	// source device publishes it unconditionally; whether it can be used is a
+	// decision for the receiving device (same OS may fetch it on paste, a
+	// different OS simply ignores it).
+	TypeRaw = "raw"
 
 	RemoteMarkerPrefix = "CLIPBOARD_SYNC_REMOTE:"
 )
@@ -58,6 +64,19 @@ type ClipboardUpdateMessage struct {
 	// preserved on any re-broadcast so the originator can recognise and drop
 	// echoed copies of its own content (defense in depth against echo loops).
 	OriginalSource string `json:"original_source,omitempty"`
+	// OS is the source platform (runtime.GOOS). Receivers use it to decide
+	// whether a native payload can be represented locally.
+	OS string `json:"os,omitempty"`
+	// NativeFormats lists the clipboard format names the source had (text,
+	// image and file payloads too). Receivers filter or use them; the source
+	// never filters on its own.
+	NativeFormats []string `json:"native_formats,omitempty"`
+}
+
+func (m ClipboardUpdateMessage) WithPlatform(os string, formats []string) ClipboardUpdateMessage {
+	m.OS = os
+	m.NativeFormats = formats
+	return m
 }
 
 type ClipboardRequestMessage struct {
@@ -178,6 +197,18 @@ func NewFileUpdate(groupID string, deviceID string, token string, files []FileMe
 	}
 }
 
+func NewRawUpdate(groupID string, deviceID string, formats []string) ClipboardUpdateMessage {
+	return ClipboardUpdateMessage{
+		Event:          TopicClipboardUpdate,
+		GroupID:        groupID,
+		DeviceID:       deviceID,
+		OriginalSource: deviceID,
+		Type:           TypeRaw,
+		NativeFormats:  formats,
+		CreatedAt:      time.Now().Unix(),
+	}
+}
+
 func NewImageUpdate(groupID string, deviceID string, token string, image ImageMeta) ClipboardUpdateMessage {
 	return ClipboardUpdateMessage{
 		Event:          TopicClipboardUpdate,
@@ -281,6 +312,11 @@ func ValidateClipboardUpdate(message ClipboardUpdateMessage) error {
 			return fmt.Errorf("image update metadata is missing")
 		}
 		return ValidateImageMeta(*message.Image)
+	case TypeRaw:
+		if len(message.NativeFormats) == 0 {
+			return fmt.Errorf("raw update native_formats are empty")
+		}
+		return nil
 	default:
 		return fmt.Errorf("unknown clipboard update type: %s", message.Type)
 	}

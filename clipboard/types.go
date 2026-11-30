@@ -15,6 +15,10 @@ const (
 	// owning application to render into our process, which breaks its own
 	// copy/paste. They are neither published nor overwritten.
 	DataTypeOpaque DataType = "opaque"
+	// DataTypeRaw carries only the native format names of a payload we did not
+	// materialise (a slide, an OLE object, ...). Receivers decide what to do
+	// with it; the source never filters.
+	DataTypeRaw DataType = "raw"
 )
 
 type Data struct {
@@ -33,6 +37,9 @@ type Data struct {
 	// agent-written remote content and never re-broadcast it.
 	OriginToken  string
 	OriginDevice string
+	// NativeFormats lists the clipboard format names the content had at the
+	// source, so receivers can filter or (same OS) fetch the original payload.
+	NativeFormats []string
 }
 
 type Clipboard interface {
@@ -49,6 +56,12 @@ type LocalContentGuard interface {
 	LocalContentProtected() bool
 }
 
+// NativeFormatReporter is implemented by clipboards that can describe the
+// native clipboard formats of the last read, e.g. ["CF_UNICODETEXT", "HTML Format"].
+type NativeFormatReporter interface {
+	NativeFormats() []string
+}
+
 func (d Data) Empty() bool {
 	switch d.Type {
 	case DataTypeText:
@@ -61,6 +74,8 @@ func (d Data) Empty() bool {
 		return d.RemoteMarker == nil
 	case DataTypeOpaque:
 		return true
+	case DataTypeRaw:
+		return len(d.NativeFormats) == 0
 	default:
 		return true
 	}

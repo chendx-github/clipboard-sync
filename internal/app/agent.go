@@ -148,6 +148,8 @@ func (a *Agent) handleLocalClipboard(ctx context.Context, data clipboard.Data) e
 	case clipboard.DataTypeImage:
 		a.logger.Info("local image clipboard detected", "mime", data.ImageMIME, "size", len(data.Image))
 		return a.publishImage(data.Image, data.ImageMIME)
+	case clipboard.DataTypeRaw:
+		return a.publishRaw(data.NativeFormats)
 	case clipboard.DataTypeOpaque:
 		// Rich application payload (Office slide, embedded object, RTF/HTML,
 		// metafile): not ours to sync.
@@ -162,8 +164,36 @@ func (a *Agent) handleLocalClipboard(ctx context.Context, data clipboard.Data) e
 	}
 }
 
+// nativeFormats reports the clipboard formats of the last local read, if the
+// backend can describe them. Published with every update so receivers, not the
+// source, decide what they can represent.
+func (a *Agent) nativeFormats() []string {
+	if reporter, ok := a.clipboard.(clipboard.NativeFormatReporter); ok {
+		return reporter.NativeFormats()
+	}
+	return nil
+}
+
+// publishRaw publishes only the metadata of a native payload we deliberately did
+// not materialise (Office slide, OLE object, ...). Same-OS peers can ask for the
+// original data; other platforms simply filter it out on arrival.
+func (a *Agent) publishRaw(formats []string) error {
+	if len(formats) == 0 {
+		return nil
+	}
+	message := protocol.NewRawUpdate(a.config.GroupID, a.deviceID, formats).WithPlatform(runtime.GOOS, formats)
+	if err := a.mq.Publish(protocol.TopicClipboardUpdate, message); err != nil {
+		return err
+	}
+	if err := a.flushMQ(5 * time.Second); err != nil {
+		return err
+	}
+	a.logger.Info("native clipboard payload descriptor published", "formats", len(formats))
+	return nil
+}
+
 func (a *Agent) publishText(text string) error {
-	message := protocol.NewTextUpdate(a.config.GroupID, a.deviceID, text)
+	message := protocol.NewTextUpdate(a.config.GroupID, a.deviceID, text).WithPlatform(runtime.GOOS, a.nativeFormats())
 	if err := a.mq.Publish(protocol.TopicClipboardUpdate, message); err != nil {
 		return err
 	}
@@ -186,7 +216,7 @@ func (a *Agent) publishFiles(paths []string) error {
 	if err != nil {
 		return err
 	}
-	message := protocol.NewFileUpdate(a.config.GroupID, a.deviceID, token, files)
+	message := protocol.NewFileUpdate(a.config.GroupID, a.deviceID, token, files).WithPlatform(runtime.GOOS, a.nativeFormats())
 	if err := a.mq.Publish(protocol.TopicClipboardUpdate, message); err != nil {
 		return err
 	}
@@ -210,7 +240,7 @@ func (a *Agent) publishImage(image []byte, mime string) error {
 	if err != nil {
 		return err
 	}
-	message := protocol.NewImageUpdate(a.config.GroupID, a.deviceID, token, meta)
+	message := protocol.NewImageUpdate(a.config.GroupID, a.deviceID, token, meta).WithPlatform(runtime.GOOS, a.nativeFormats())
 	if err := a.mq.Publish(protocol.TopicClipboardUpdate, message); err != nil {
 		return err
 	}
@@ -246,6 +276,8 @@ func (a *Agent) onClipboardUpdate(_ string, payload []byte) error {
 		return a.applyRemoteFiles(message)
 	case protocol.TypeImage:
 		return a.applyRemoteImage(message)
+	case protocol.TypeRaw:
+		return a.applyRemoteRaw(message)
 	default:
 		return fmt.Errorf("unknown clipboard update type: %s", message.Type)
 	}
@@ -318,6 +350,33 @@ func (a *Agent) applyRemoteFiles(message protocol.ClipboardUpdateMessage) error 
 	}
 	a.logger.Info("remote file metadata cached", "token", message.Token, "source_device", message.DeviceID, "files", len(message.Files))
 	return nil
+}
+
+// applyRemoteRaw is the receiver-side filter for native payloads the source
+// deliberately did not materialise. The source always publishes them; here we
+// decide whether this device could ever use them.
+func (a *Agent) applyRemoteRaw(message protocol.ClipboardUpdateMessage) error {
+	switch {
+	case message.OS != "" && message.OS != runtime.GOOS:
+		a.logger.Info("skip native payload: source platform differs",
+			"source_os", message.OS, "local_os", runtime.GOOS, "formats", len(message.NativeFormats))
+	case a.clipboard == nil:
+		return nil
+	default:
+		// Same OS: the payload could be restored faithfully. Content is fetched on
+		// demand like files (not implemented yet), so nothing is applied now and
+		// the local clipboard stays untouched.
+		a.logger.Info("native payload available from same-OS peer; paste-time fetch not implemented yet",
+			"formats", len(message.NativeFormats), "sample", sampleFormats(message.NativeFormats))
+	}
+	return nil
+}
+
+func sampleFormats(formats []string) []string {
+	if len(formats) > 4 {
+		return formats[:4]
+	}
+	return formats
 }
 
 func (a *Agent) applyRemoteImage(message protocol.ClipboardUpdateMessage) error {
