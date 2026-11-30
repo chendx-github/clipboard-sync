@@ -39,8 +39,8 @@
 - Linux FUSE 挂载异常后自动尝试恢复
 - Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆
 - Windows 单实例保护，避免重复启动两个 Agent 抢剪贴板
-- **默认不抢占本地剪贴板**：只同步元数据，内容在需要时才写入（`auto_apply: false`）
-- 按需粘贴触发：Windows 全局热键（自动选择可用的组合，日志会打印），两端都可 `agent paste`；`agent paste -cmd status` 查看待粘贴内容
+- 默认自动同步（`auto_apply: true`）：文本/图片/文件到达即写入剪贴板，复制完就能直接粘贴
+- 可选"按需粘贴"模式（`auto_apply: false`）：只同步元数据，用 Windows 热键或 `agent paste` 显式取用；`agent paste -cmd status` 查看待粘贴内容
 - 发送端不做格式过滤：文本、图片、文件照常发布，并附带该次复制实际包含的原生格式清单（`native_formats`）与来源系统（`os`）
 - 纯对象载荷（幻灯片、OLE 对象等）只发布元数据描述符，由接收端决定如何处理
 - 接收端负责过滤：跨系统无法还原的原生载荷直接忽略并记录日志，同系统留待粘贴时再取（见当前限制）
@@ -84,14 +84,14 @@ clipboard_file_format: "uri-list" # Dolphin 使用 uri-list；Nautilus/Files 使
 
 ## 使用方式
 
-### 按需粘贴（默认模型）
+### 按需粘贴（`auto_apply: false` 时）
 
-同步不再改动本机剪贴板，避免把正在用的内容冲掉：
+某些场景不想让远端内容覆盖本机剪贴板（比如正在连续处理本地复制的内容），可以关掉自动写入：
 
 1. 在设备 A 复制文本、图片或文件。
 2. 设备 B 只收到元数据，日志会打印 `remote clipboard cached (auto_apply disabled)`，本机剪贴板保持不变。
 3. 需要使用时触发一次粘贴：
-   - Windows：按全局热键（默认尝试 `Ctrl+Alt+V`，被占用时自动退到 `Ctrl+Shift+V` 等，启动日志里有 `paste trigger registered hotkey=...`）
+   - Windows：按全局热键（启动日志里的 `paste trigger registered hotkey=...`，这台机器上 `Ctrl+Alt+V` 被占用，实际是 `Ctrl+Shift+V`）
    - 任意平台：`./agent paste`（配置里的 `control_addr`，默认 `127.0.0.1:17890`）
 4. 触发后内容才会从源设备按需拉取并写入本机剪贴板，随后正常 `Ctrl+V`。
 
@@ -102,9 +102,9 @@ clipboard_file_format: "uri-list" # Dolphin 使用 uri-list；Nautilus/Files 使
 # text from linux-A (21 chars)
 ```
 
-想让远端内容到达即生效（旧的自动覆盖行为），把配置改成 `auto_apply: true` 即可。
+默认就是自动写入（`auto_apply: true`）；上面这套是关掉自动写入后的用法。
 
-### 文本和图片（`auto_apply: true` 时）
+### 文本和图片（默认 `auto_apply: true`）
 
 1. 在设备 A 复制文本或图片。
 2. 设备 B 自动接收并写入本机剪贴板。
@@ -236,7 +236,7 @@ download_dir: ""                             # spool 和落地目录，留空使
 mount_dir: ""                                # Linux FUSE 挂载目录，留空使用系统临时目录
 log_level: "error"                           # debug | info | warn | error
 clipboard_file_format: "uri-list"            # Linux: uri-list (Dolphin) | gnome (Nautilus/Files)
-auto_apply: false                            # false=只同步元数据，粘贴时取内容；true=到达即写入剪贴板
+auto_apply: true                             # true=到达即写入剪贴板；false=只同步元数据，按需粘贴
 control_addr: "127.0.0.1:17890"              # agent paste / status 的本机控制地址
 ```
 
@@ -244,7 +244,7 @@ control_addr: "127.0.0.1:17890"              # agent paste / status 的本机控
 
 - `nats_url` 必须是所有设备可访问的地址；远程 NATS 不应填写 `localhost`。
 - `chunk_size` 最低为 `65536`，默认 `1048576`（1 MiB）。分块越大单条消息越大，快速传大文件时容易把 NATS 的每客户端待发缓冲区灌满，所以不建议调到 8 MiB 以上；同时 NATS 的 `max_payload` 必须大于 `chunk_size` 加协议开销。
-- `auto_apply` 默认 `false`：远端内容只以元数据形式缓存，本机剪贴板完全不动，需要时用热键或 `agent paste` 取用；改成 `true` 则回到“到达即覆盖”的旧行为。
+- `auto_apply` 默认 `true`：远端内容到达即写入剪贴板。改成 `false` 则只缓存元数据，需要时用热键或 `agent paste` 取用（本机剪贴板完全不动）。
 - `control_addr` 仅监听本机回环，`agent paste` / `agent paste -cmd status` 通过它驱动正在运行的 agent。
 - `token_ttl` 不是“复制后必须在这个时间内粘贴”：当前剪贴板内容对应的 token 一直有效，该值只控制**被新内容替换后**旧 token 的保留时间，并在每次成功请求时续期。
 - `cache_dir`、`download_dir` 和 `mount_dir` 在生产环境建议设置为稳定且可写的目录。
@@ -325,7 +325,7 @@ max_pending: 268435456   # 256 MiB；默认 64 MiB 在 1 MiB 分块快速传大�
 ### Windows 上从 PowerPoint 复制幻灯片后粘贴报错
 
 - 复制幻灯片时剪贴板里是 **对象类** 格式（`PowerPoint 12.0 Internal Slides`、`PowerPoint 14.0 Slides Package`、`ActiveClipBoard`、`Art::GVML ClipFormat`、`Embed Source`、`Object Descriptor`、`EnhancedMetafile` …）。Agent 只发布一个**元数据描述符**（`type=raw` + `native_formats`），既不把对象渲染成图片，也不改动本机剪贴板 —— 所以本地复制/粘贴不受影响。
-- 默认 `auto_apply: false` 下，任何远端内容（包括文本）都不会自动写入剪贴板，必须显式触发粘贴，因此不会出现“刚复制的幻灯片被远端文本冲掉”的情况。
+- 若把 `auto_apply` 关掉，任何远端内容（包括文本）都不会自动写入剪贴板，必须显式触发粘贴，自然也不会出现“刚复制的幻灯片被远端文本冲掉”的情况。
 - 接收端在 `applyRemoteRaw` 里做过滤：来源系统与本地不同（例如 Windows → Linux）就直接忽略并记录 `skip native payload: source platform differs`；同系统则记录 `native payload available from same-OS peer`，内容留待粘贴时再取（尚未实现，见[当前限制](#当前限制)）。
 - 若改回 `auto_apply: true`，则只有本机剪贴板确实是**对象载荷**时才会短暂跳过远端写入（45 秒，日志 `keep local clipboard: rich application payload in use`）；`HTML Format` / `Rich Text Format` 这类普通文本附带格式不会触发。
 - 如果仍然报错，请先暂停第三方剪贴板管理器（CopyQ 等）再试：它们会接管剪贴板并把 Office 私有格式丢掉。
