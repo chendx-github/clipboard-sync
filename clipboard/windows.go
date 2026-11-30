@@ -77,6 +77,7 @@ var (
 	canUploadCloudID       uint32
 	// Rich application payloads we never read or replace (see DataTypeOpaque).
 	richFormatIDs      []uint32
+	richFormatNames    []string
 	watchNotify        chan struct{}
 	watchNotifyMu      sync.Mutex
 	clipboardOwnerHwnd uintptr
@@ -96,7 +97,17 @@ type windowsClipboard struct {
 	pendingSeq   uint32
 	nextReadAt   time.Time
 	retryCount   int
+	// richSeenAt is when an object payload (Office slide, OLE object, metafile)
+	// was last observed on the clipboard; zero while the clipboard holds plain
+	// text/files/images. Remote content is held back for a short grace period
+	// after such a copy so the user can still paste what they just copied.
+	richSeenAt time.Time
 }
+
+// richProtectionWindow bounds how long a locally copied rich object payload
+// keeps remote updates out. Without a bound, a slide left on the clipboard
+// would block clipboard sync for as long as it stays there.
+const richProtectionWindow = 45 * time.Second
 
 type point struct {
 	X int32
@@ -160,18 +171,22 @@ func New(pollInterval time.Duration, _ string) (Clipboard, error) {
 		canIncludeHistoryID = registerFormatID("CanIncludeInClipboardHistory")
 		canUploadCloudID = registerFormatID("CanUploadToCloudClipboard")
 		for _, name := range []string{
-			"PowerPoint 12.0",      // slide / shape payload (Office 2007+)
-			"PowerPoint 11.0",      // slide / shape payload (Office 2003)
-			"Art::GVML ClipFormat", // Office drawing objects
-			"Embed Source",         // OLE embedded object
-			"Object Descriptor",    // OLE object description
-			"Rich Text Format",     // WordPad / Word rich text
-			"HTML Format",          // HTML fragment with resources
-			"EnhancedMetafile",     // vector metafile
-			"METAFILEPICT",         // vector metafile
+			"PowerPoint 12.0",                 // slide / shape payload (Office 2007+)
+			"PowerPoint 11.0",                 // slide / shape payload (Office 2003)
+			"PowerPoint 12.0 Internal Slides", // real Office 2007+ slide payload
+			"PowerPoint 12.0 Internal Theme",
+			"PowerPoint 12.0 Internal Color Scheme",
+			"PowerPoint 14.0 Slides Package", // PowerPoint 2010+ package
+			"ActiveClipBoard",                // PowerPoint active slide/shape
+			"Art::GVML ClipFormat",           // Office drawing objects
+			"Embed Source",                   // OLE embedded object
+			"Object Descriptor",              // OLE object description
+			"EnhancedMetafile",               // vector metafile
+			"METAFILEPICT",                   // vector metafile
 		} {
 			if id := registerFormatID(name); id != 0 {
 				richFormatIDs = append(richFormatIDs, id)
+				richFormatNames = append(richFormatNames, name)
 			}
 		}
 	})
@@ -211,8 +226,10 @@ func (c *windowsClipboard) Read() (Data, error) {
 		// Never read these formats: pulling on PNG/DIB/metafiles makes the owning
 		// application render the object into us, which is slow and breaks its own
 		// copy/paste (e.g. copying a PowerPoint slide then pasting it).
+		c.richSeenAt = time.Now()
 		return finish(Data{Type: DataTypeOpaque, Fingerprint: "opaque:" + clipboardSequenceNumberString()}, nil)
 	}
+	c.richSeenAt = time.Time{}
 	if isClipboardFormatAvailable(cfHDrop) {
 		files, err := readFileDropList()
 		if err == nil && len(files) > 0 {
@@ -350,6 +367,7 @@ func (c *windowsClipboard) stampRemoteMarker(data Data) error {
 
 func (c *windowsClipboard) Watch(out chan Data) {
 	go func() {
+		var lastReadFailLog time.Time
 		notify := make(chan struct{}, 1)
 		watchNotifyMu.Lock()
 		watchNotify = notify
@@ -357,19 +375,73 @@ func (c *windowsClipboard) Watch(out chan Data) {
 
 		go runClipboardMessageWindow()
 
+		// Safety net: even if the clipboard-change window never receives a
+		// notification (window creation/listener registration can fail, and some
+		// environments stop delivering WM_CLIPBOARDUPDATE), poll the clipboard
+		// sequence number so local copies are still published.
+		go func() {
+			interval := c.pollInterval
+			if interval <= 0 {
+				interval = 700 * time.Millisecond
+			}
+			for {
+				time.Sleep(interval)
+				seq := clipboardSequenceNumber()
+				if seq == 0 {
+					continue
+				}
+				c.mu.Lock()
+				changed := seq != c.lastSeq
+				if changed {
+					c.lastSeq = seq
+				}
+				c.mu.Unlock()
+				if changed {
+					select {
+					case notify <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+
 		for range notify {
 			time.Sleep(300 * time.Millisecond)
 			if c.shouldIgnoreCurrentEvent() {
+				slog.Debug("windows clipboard event ignored (own write)")
 				continue
 			}
 			data, err := c.readWithShortRetry()
-			if err != nil || data.Empty() || data.Fingerprint == "" || data.Fingerprint == c.last {
+			if err != nil {
+				if time.Since(lastReadFailLog) > 30*time.Second {
+					lastReadFailLog = time.Now()
+					slog.Warn("windows clipboard read failed", "error", err)
+				}
+				requeueClipboardEvent(notify)
+				continue
+			}
+			if data.Empty() {
+				slog.Debug("windows clipboard event has no syncable content", "type", string(data.Type))
+				continue
+			}
+			if data.Fingerprint == "" || data.Fingerprint == c.last {
 				continue
 			}
 			c.last = data.Fingerprint
 			out <- data
 		}
 	}()
+}
+
+// requeueClipboardEvent schedules another read pass shortly after a failed one
+// so a transient clipboard lock cannot silently drop a copied item.
+func requeueClipboardEvent(notify chan struct{}) {
+	time.AfterFunc(500*time.Millisecond, func() {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	})
 }
 
 func (c *windowsClipboard) shouldIgnoreCurrentEvent() bool {
@@ -389,13 +461,16 @@ func (c *windowsClipboard) shouldIgnoreCurrentEvent() bool {
 
 func (c *windowsClipboard) readWithShortRetry() (Data, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	// Other clipboard owners (CopyQ, Explorer, RDP) briefly hold the clipboard
+	// right after a copy, so a single OpenClipboard failure must not drop the
+	// event; retry for about a second before giving up.
+	for attempt := 0; attempt < 10; attempt++ {
 		data, err := c.Read()
 		if err == nil {
 			return data, nil
 		}
 		lastErr = err
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return Data{}, lastErr
 }
@@ -428,12 +503,14 @@ func runClipboardMessageWindow() {
 		0,
 	)
 	if hwnd == 0 {
+		slog.Error("windows clipboard watcher: CreateWindowEx failed; falling back to polling")
 		return
 	}
 	clipboardOwnerMu.Lock()
 	clipboardOwnerHwnd = hwnd
 	clipboardOwnerMu.Unlock()
-	if ret, _, _ := procAddClipboardListen.Call(hwnd); ret == 0 {
+	if ret, _, err := procAddClipboardListen.Call(hwnd); ret == 0 {
+		slog.Error("windows clipboard watcher: AddClipboardFormatListener failed; falling back to polling", "error", err)
 		return
 	}
 	var msg windowMessage
@@ -542,25 +619,27 @@ func readClipboardFormat(format uint32) (string, error) {
 // application payload (Office slide, embedded object, RTF/HTML, metafile).
 // Callers must already hold the clipboard open.
 func clipboardHasRichPayload() bool {
-	for _, id := range richFormatIDs {
+	for i, id := range richFormatIDs {
 		if id != 0 && isClipboardFormatAvailable(id) {
+			slog.Debug("windows clipboard rich payload matched", "format", richFormatNames[i], "id", id)
 			return true
 		}
 	}
 	return false
 }
 
-// LocalContentProtected implements clipboard.LocalContentGuard.
+// LocalContentProtected implements clipboard.LocalContentGuard: it reports
+// whether a rich object payload was copied locally within the protection
+// window. After the window expires remote content is applied again, so a slide
+// sitting on the clipboard does not block clipboard sync forever.
 func (c *windowsClipboard) LocalContentProtected() bool {
-	if !openClipboardFastOK() {
+	c.mu.Lock()
+	seen := c.richSeenAt
+	c.mu.Unlock()
+	if seen.IsZero() {
 		return false
 	}
-	defer closeClipboard()
-	return clipboardHasRichPayload()
-}
-
-func openClipboardFastOK() bool {
-	return openClipboardFast() == nil
+	return time.Since(seen) < richProtectionWindow
 }
 
 func clipboardSequenceNumberString() string {

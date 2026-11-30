@@ -39,7 +39,7 @@
 - Linux FUSE 挂载异常后自动尝试恢复
 - Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆
 - Windows 单实例保护，避免重复启动两个 Agent 抢剪贴板
-- 本地剪贴板是 Office 幻灯片、OLE 对象、RTF/HTML、矢量图元等富载荷时，不会被远端内容覆盖，也不会被当作图片广播
+- 本地剪贴板是 Office 幻灯片、OLE 对象、矢量图元等"对象"载荷时，不读取也不覆盖，并给出 45 秒保护窗口，避免远端内容冲掉刚复制的内容
 - 默认仅输出错误日志，正常运行保持安静
 
 ## 快速开始
@@ -296,8 +296,9 @@ max_pending: 268435456   # 256 MiB；默认 64 MiB 在 1 MiB 分块快速传大�
 
 ### Windows 上从 PowerPoint 复制幻灯片后粘贴报错
 
-- 新版会识别 Office/富对象格式（`PowerPoint 12.0`、`Art::GVML ClipFormat`、`Embed Source`、`Rich Text Format`、`HTML Format`、`EnhancedMetafile` 等）。存在这些格式时，Agent **既不读取也不覆盖**这份剪贴板内容，避免强制 PowerPoint 把对象渲染进 Agent 进程、以及避免远端内容把刚复制的幻灯片冲掉。
-- 日志会出现 `keep local clipboard: rich application payload in use`。
+- 新版识别 **对象类** 剪贴板格式：`PowerPoint 12.0` / `PowerPoint 11.0` / `PowerPoint 12.0 Internal Slides` / `PowerPoint 12.0 Internal Theme` / `PowerPoint 12.0 Internal Color Scheme` / `PowerPoint 14.0 Slides Package` / `ActiveClipBoard` / `Art::GVML ClipFormat` / `Embed Source` / `Object Descriptor` / `EnhancedMetafile` / `METAFILEPICT`。命中时 Agent **既不读取也不覆盖**，避免强制 PowerPoint 把对象渲染进 Agent 进程，也避免远端内容冲掉刚复制的幻灯片。
+- 保护是**限时**的：从检测到该对象内容起 45 秒内跳过远端文本/图片/文件更新（日志 `keep local clipboard: rich application payload in use`），超过 45 秒后恢复正常同步，避免幻灯片长期占据剪贴板导致完全不同步。
+- `HTML Format` / `Rich Text Format` 只是普通文本的附带格式（浏览器、Word 复制文本时都有），**不会**触发保护，文本同步不受影响。
 - 如果仍然报错，请先暂停第三方剪贴板管理器（CopyQ 等）再试：它们会接管剪贴板并把 Office 私有格式丢掉。
 
 ### 远程内容出现在剪贴板管理器/云剪贴板历史里
@@ -313,7 +314,8 @@ Windows 侧写入时会声明 `ExcludeClipboardContentFromMonitorProcessing`、`
 - 使用 systemd、pm2 或 Windows 计划任务在用户登录后启动 Agent。
 - 为每个设备配置固定的 `device_id`，并为不同团队或环境分配不同 `group_id`。
 - 生产环境将 NATS 部署在可信网络中，并按实际需要配置网络访问控制。
-- 默认日志级别为 `error`；排障结束后恢复该级别，避免正常传输刷屏。
+- 默认日志级别为 `error`；排障结束后恢复该级别，避免正常传输刷屏。`log_level` 现在同样作用于 presenter 与剪贴板后端（内部统一到 slog 默认 logger）。
+- Windows 的剪贴板变更监听带**轮询兜底**：即使 `WM_CLIPBOARDUPDATE` 通知窗口/监听注册失败，也会按 `poll_interval_ms` 比对剪贴板序号，保证本地复制仍能发布出去。
 - **Windows 只能存在一个实例**：新版用命名互斥量做单实例保护，重复双击会直接退出并提示 `another clipboard-sync agent is already running`。
 - **Windows 必须在交互式登录会话里启动**：剪贴板属于用户会话，通过 SSH（session 0）或 Windows 服务方式启动的 Agent 拿不到剪贴板；可用 `schtasks /run` 配合任务计划（Interactive 登录类型）拉起。
 - 建议把 Windows 端 stdout 重定向到日志文件，否则双击启动时没有日志可查。
@@ -365,7 +367,7 @@ GOOS=windows GOARCH=amd64 go build -o agent.exe ./cmd/agent
 - Linux -> Windows 的大文件吞吐可能低于 Windows -> Linux，主要受 Windows Explorer 的 OLE 虚拟文件读取方式影响。
 - 为保证文件管理器不被阻塞，`IStream` 单次读取上限为 1 MiB；超大文件会有多次往返，但不会再卡住 Explorer。
 - 传输依赖 NATS 的每客户端缓冲：`max_pending` 太小会在快速传大文件时丢块（现已有自动重试，但仍建议调大）。
-- 当目标端本地剪贴板正持有 Office/富对象载荷时，这段时间内的远端更新会被跳过（优先保护本地内容）。
+- 目标端本地剪贴板持有 Office/对象载荷时，其后 45 秒内的远端更新会被跳过（优先保护本地内容）；普通文本不受影响。
 - 剪贴板内容进入目标端剪贴板时会（Windows 上）标记为排除监视；Linux 侧剪贴板管理器没有对应协议，如需彻底屏蔽请在其排除规则里处理。
 - Linux 文件剪贴板只能同时发布一种 MIME 格式；同一台设备需要在 Dolphin 与 GNOME Files/Nautilus 之间切换使用时，必须修改 `clipboard_file_format` 并重启 Agent。
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -90,6 +91,9 @@ func bootstrap(configPath string) (*app.Agent, func(), error) {
 		return nil, nil, err
 	}
 	logger := logx.New(cfg.LogLevel)
+	// Presenter and clipboard backends log through the slog default logger;
+	// without this their debug lines ignore the configured level entirely.
+	slog.SetDefault(logger)
 	clip, err := clipboard.New(cfg.PollInterval(), cfg.ClipboardFileFormat)
 	if err != nil {
 		return nil, nil, err
