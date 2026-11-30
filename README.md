@@ -39,6 +39,7 @@
 - Linux FUSE 挂载异常后自动尝试恢复
 - Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆
 - Windows 单实例保护，避免重复启动两个 Agent 抢剪贴板
+- 本地剪贴板是 Office 幻灯片、OLE 对象、RTF/HTML、矢量图元等富载荷时，不会被远端内容覆盖，也不会被当作图片广播
 - 默认仅输出错误日志，正常运行保持安静
 
 ## 快速开始
@@ -293,6 +294,12 @@ max_pending: 268435456   # 256 MiB；默认 64 MiB 在 1 MiB 分块快速传大�
 
 旧版本会把整个文件以 `HGlobal` 形式同步交给 Explorer 的 UI 线程。现在只提供 `IStream` 并单次限幅（1 MiB），Explorer 会流式读取并保持可操作；若仍出现长时间无响应，请查看日志中的 `windows file stream read failed`。
 
+### Windows 上从 PowerPoint 复制幻灯片后粘贴报错
+
+- 新版会识别 Office/富对象格式（`PowerPoint 12.0`、`Art::GVML ClipFormat`、`Embed Source`、`Rich Text Format`、`HTML Format`、`EnhancedMetafile` 等）。存在这些格式时，Agent **既不读取也不覆盖**这份剪贴板内容，避免强制 PowerPoint 把对象渲染进 Agent 进程、以及避免远端内容把刚复制的幻灯片冲掉。
+- 日志会出现 `keep local clipboard: rich application payload in use`。
+- 如果仍然报错，请先暂停第三方剪贴板管理器（CopyQ 等）再试：它们会接管剪贴板并把 Office 私有格式丢掉。
+
 ### 远程内容出现在剪贴板管理器/云剪贴板历史里
 
 Windows 侧写入时会声明 `ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory=0`、`CanUploadToCloudClipboard=0`，主流剪贴板管理器（如 CopyQ）与 Windows 剪贴板历史会跳过这类内容。如果仍被记录，请在该工具的排除/忽略规则里跳过对应格式。
@@ -358,7 +365,8 @@ GOOS=windows GOARCH=amd64 go build -o agent.exe ./cmd/agent
 - Linux -> Windows 的大文件吞吐可能低于 Windows -> Linux，主要受 Windows Explorer 的 OLE 虚拟文件读取方式影响。
 - 为保证文件管理器不被阻塞，`IStream` 单次读取上限为 1 MiB；超大文件会有多次往返，但不会再卡住 Explorer。
 - 传输依赖 NATS 的每客户端缓冲：`max_pending` 太小会在快速传大文件时丢块（现已有自动重试，但仍建议调大）。
-- 剪贴板内容会进入目标端剪贴板，但（Windows 上）会标记为排除监视；Linux 侧的剪贴板管理器没有对应协议，如需彻底屏蔽请在其排除规则里处理。
+- 当目标端本地剪贴板正持有 Office/富对象载荷时，这段时间内的远端更新会被跳过（优先保护本地内容）。
+- 剪贴板内容进入目标端剪贴板时会（Windows 上）标记为排除监视；Linux 侧剪贴板管理器没有对应协议，如需彻底屏蔽请在其排除规则里处理。
 - Linux 文件剪贴板只能同时发布一种 MIME 格式；同一台设备需要在 Dolphin 与 GNOME Files/Nautilus 之间切换使用时，必须修改 `clipboard_file_format` 并重启 Agent。
 
 ## 贡献

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,13 +75,15 @@ var (
 	excludeMonitorFormatID uint32
 	canIncludeHistoryID    uint32
 	canUploadCloudID       uint32
-	watchNotify            chan struct{}
-	watchNotifyMu          sync.Mutex
-	clipboardOwnerHwnd     uintptr
-	clipboardOwnerMu       sync.Mutex
-	delayedDIB             []byte
-	delayedDIBMu           sync.Mutex
-	wndProcCallback        = syscall.NewCallback(clipboardWndProc)
+	// Rich application payloads we never read or replace (see DataTypeOpaque).
+	richFormatIDs      []uint32
+	watchNotify        chan struct{}
+	watchNotifyMu      sync.Mutex
+	clipboardOwnerHwnd uintptr
+	clipboardOwnerMu   sync.Mutex
+	delayedDIB         []byte
+	delayedDIBMu       sync.Mutex
+	wndProcCallback    = syscall.NewCallback(clipboardWndProc)
 )
 
 type windowsClipboard struct {
@@ -156,6 +159,21 @@ func New(pollInterval time.Duration, _ string) (Clipboard, error) {
 		excludeMonitorFormatID = registerFormatID("ExcludeClipboardContentFromMonitorProcessing")
 		canIncludeHistoryID = registerFormatID("CanIncludeInClipboardHistory")
 		canUploadCloudID = registerFormatID("CanUploadToCloudClipboard")
+		for _, name := range []string{
+			"PowerPoint 12.0",      // slide / shape payload (Office 2007+)
+			"PowerPoint 11.0",      // slide / shape payload (Office 2003)
+			"Art::GVML ClipFormat", // Office drawing objects
+			"Embed Source",         // OLE embedded object
+			"Object Descriptor",    // OLE object description
+			"Rich Text Format",     // WordPad / Word rich text
+			"HTML Format",          // HTML fragment with resources
+			"EnhancedMetafile",     // vector metafile
+			"METAFILEPICT",         // vector metafile
+		} {
+			if id := registerFormatID(name); id != 0 {
+				richFormatIDs = append(richFormatIDs, id)
+			}
+		}
 	})
 	return &windowsClipboard{pollInterval: pollInterval}, nil
 }
@@ -188,6 +206,12 @@ func (c *windowsClipboard) Read() (Data, error) {
 				return finish(data, nil)
 			}
 		}
+	}
+	if clipboardHasRichPayload() {
+		// Never read these formats: pulling on PNG/DIB/metafiles makes the owning
+		// application render the object into us, which is slow and breaks its own
+		// copy/paste (e.g. copying a PowerPoint slide then pasting it).
+		return finish(Data{Type: DataTypeOpaque, Fingerprint: "opaque:" + clipboardSequenceNumberString()}, nil)
 	}
 	if isClipboardFormatAvailable(cfHDrop) {
 		files, err := readFileDropList()
@@ -512,6 +536,35 @@ func readClipboardFormat(format uint32) (string, error) {
 	defer procGlobalUnlock.Call(h)
 	text := windows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr)))
 	return text, nil
+}
+
+// clipboardHasRichPayload reports whether the current clipboard carries a rich
+// application payload (Office slide, embedded object, RTF/HTML, metafile).
+// Callers must already hold the clipboard open.
+func clipboardHasRichPayload() bool {
+	for _, id := range richFormatIDs {
+		if id != 0 && isClipboardFormatAvailable(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// LocalContentProtected implements clipboard.LocalContentGuard.
+func (c *windowsClipboard) LocalContentProtected() bool {
+	if !openClipboardFastOK() {
+		return false
+	}
+	defer closeClipboard()
+	return clipboardHasRichPayload()
+}
+
+func openClipboardFastOK() bool {
+	return openClipboardFast() == nil
+}
+
+func clipboardSequenceNumberString() string {
+	return strconv.FormatUint(uint64(clipboardSequenceNumber()), 10)
 }
 
 func registerFormatID(name string) uint32 {

@@ -148,6 +148,10 @@ func (a *Agent) handleLocalClipboard(ctx context.Context, data clipboard.Data) e
 	case clipboard.DataTypeImage:
 		a.logger.Info("local image clipboard detected", "mime", data.ImageMIME, "size", len(data.Image))
 		return a.publishImage(data.Image, data.ImageMIME)
+	case clipboard.DataTypeOpaque:
+		// Rich application payload (Office slide, embedded object, RTF/HTML,
+		// metafile): not ours to sync.
+		return nil
 	case clipboard.DataTypeRemote:
 		if data.RemoteMarker != nil {
 			a.logger.Debug("skipping remote-origin clipboard content", "source", data.RemoteMarker.SourceDevice, "token", data.RemoteMarker.Token)
@@ -247,7 +251,21 @@ func (a *Agent) onClipboardUpdate(_ string, payload []byte) error {
 	}
 }
 
+// keepLocalContent reports whether the local clipboard holds a rich application
+// payload (Office slide, embedded object, ...) that replacing would destroy.
+func (a *Agent) keepLocalContent(remoteType string, token string) bool {
+	guard, ok := a.clipboard.(clipboard.LocalContentGuard)
+	if !ok || !guard.LocalContentProtected() {
+		return false
+	}
+	a.logger.Info("keep local clipboard: rich application payload in use", "skipped_remote_type", remoteType, "token", token)
+	return true
+}
+
 func (a *Agent) applyRemoteText(message protocol.ClipboardUpdateMessage) error {
+	if a.keepLocalContent(protocol.TypeText, message.Token) {
+		return nil
+	}
 	data := clipboard.Data{Type: clipboard.DataTypeText, Text: message.Text}
 	originDevice := message.OriginalSource
 	if originDevice == "" {
@@ -267,6 +285,9 @@ func (a *Agent) applyRemoteText(message protocol.ClipboardUpdateMessage) error {
 }
 
 func (a *Agent) applyRemoteFiles(message protocol.ClipboardUpdateMessage) error {
+	if a.keepLocalContent(protocol.TypeFile, message.Token) {
+		return nil
+	}
 	state := cache.RemoteClipboardState{
 		Token:        message.Token,
 		GroupID:      message.GroupID,
@@ -300,6 +321,9 @@ func (a *Agent) applyRemoteFiles(message protocol.ClipboardUpdateMessage) error 
 }
 
 func (a *Agent) applyRemoteImage(message protocol.ClipboardUpdateMessage) error {
+	if a.keepLocalContent(protocol.TypeImage, message.Token) {
+		return nil
+	}
 	if message.Image == nil {
 		return fmt.Errorf("remote image metadata is missing")
 	}

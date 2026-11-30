@@ -9,6 +9,12 @@ const (
 	DataTypeFiles  DataType = protocol.TypeFile
 	DataTypeImage  DataType = protocol.TypeImage
 	DataTypeRemote DataType = "remote-file"
+	// DataTypeOpaque marks local clipboard payloads this agent must not touch:
+	// rich application data (Office slides, objects, metafiles, RTF/HTML). Such
+	// payloads cannot be re-created faithfully, and reading them forces the
+	// owning application to render into our process, which breaks its own
+	// copy/paste. They are neither published nor overwritten.
+	DataTypeOpaque DataType = "opaque"
 )
 
 type Data struct {
@@ -35,6 +41,14 @@ type Clipboard interface {
 	Watch(chan Data)
 }
 
+// LocalContentGuard is implemented by clipboards that can tell whether the
+// current local content belongs to a rich application payload (Office slides,
+// embedded objects, ...). The agent then leaves that content alone instead of
+// replacing it with remote data.
+type LocalContentGuard interface {
+	LocalContentProtected() bool
+}
+
 func (d Data) Empty() bool {
 	switch d.Type {
 	case DataTypeText:
@@ -45,6 +59,8 @@ func (d Data) Empty() bool {
 		return len(d.Image) == 0
 	case DataTypeRemote:
 		return d.RemoteMarker == nil
+	case DataTypeOpaque:
+		return true
 	default:
 		return true
 	}
