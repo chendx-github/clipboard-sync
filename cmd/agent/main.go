@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
-	"time"
 
 	"clipboard-sync/cache"
 	"clipboard-sync/clipboard"
@@ -63,22 +63,28 @@ func runAgent(args []string) error {
 	return nil
 }
 
+// runPaste asks the running agent to write the pending remote clipboard item
+// into the local clipboard ("metadata sync + fetch on paste").
 func runPaste(args []string) error {
 	fs := flag.NewFlagSet("paste", flag.ContinueOnError)
 	configPath := fs.String("config", "configs/config.yaml", "path to config yaml")
-	timeout := fs.Duration("timeout", 10*time.Minute, "paste transfer timeout")
+	command := fs.String("cmd", "paste", "control command: paste | status")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	agent, cleanup, err := bootstrap(*configPath)
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		return err
 	}
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
-	return agent.RequestRemotePaste(ctx, *timeout)
+	reply, err := app.SendControl(cfg.ControlAddr, *command)
+	if err != nil {
+		return err
+	}
+	fmt.Println(reply)
+	if strings.HasPrefix(reply, "error:") {
+		return fmt.Errorf("%s", strings.TrimPrefix(reply, "error: "))
+	}
+	return nil
 }
 
 func bootstrap(configPath string) (*app.Agent, func(), error) {
@@ -114,5 +120,5 @@ func bootstrap(configPath string) (*app.Agent, func(), error) {
 }
 
 func usage() error {
-	return fmt.Errorf("usage: agent [run] [-config configs/config.yaml] | agent paste [-config configs/config.yaml]")
+	return fmt.Errorf("usage: agent [run] [-config configs/config.yaml] | agent paste [-cmd paste|status] [-config configs/config.yaml]")
 }

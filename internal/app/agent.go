@@ -39,6 +39,10 @@ type Agent struct {
 	presenterMu   sync.Mutex
 	lastSeen      string
 	requested     map[string]struct{}
+	// pending holds the newest remote clipboard item when auto_apply is off.
+	// Nothing is written to the local clipboard until the user triggers paste.
+	pendingMu sync.Mutex
+	pending   *protocol.ClipboardUpdateMessage
 }
 
 func NewAgent(deviceID string, cfg config.Config, clip clipboard.Clipboard, mqClient *mq.Client, store *cache.Store, logger *slog.Logger) *Agent {
@@ -80,9 +84,16 @@ func (a *Agent) Start(ctx context.Context) error {
 	if err := a.subscribe(); err != nil {
 		return err
 	}
+	clipboard.SetTriggerHandler(func() {
+		if err := a.ApplyPending(); err != nil {
+			a.logger.Warn("paste trigger: nothing applied", "error", err)
+			return
+		}
+	})
 	watchCh := make(chan clipboard.Data, 8)
 	a.clipboard.Watch(watchCh)
-	a.logger.Info("agent started", "device_id", a.deviceID)
+	go a.ServeControl(ctx)
+	a.logger.Info("agent started", "device_id", a.deviceID, "auto_apply", a.config.AutoApply)
 	for {
 		select {
 		case <-ctx.Done():
@@ -269,6 +280,10 @@ func (a *Agent) onClipboardUpdate(_ string, payload []byte) error {
 		a.logger.Info("ignoring echoed clipboard update from self", "type", message.Type, "token", message.Token, "device", message.DeviceID)
 		return nil
 	}
+	if message.Type != protocol.TypeRaw && !a.config.AutoApply {
+		a.cachePending(message)
+		return nil
+	}
 	switch message.Type {
 	case protocol.TypeText:
 		return a.applyRemoteText(message)
@@ -281,6 +296,78 @@ func (a *Agent) onClipboardUpdate(_ string, payload []byte) error {
 	default:
 		return fmt.Errorf("unknown clipboard update type: %s", message.Type)
 	}
+}
+
+// cachePending stores the newest remote item without touching the local
+// clipboard. Applying it later is an explicit user action (hotkey / `agent paste`).
+func (a *Agent) cachePending(message protocol.ClipboardUpdateMessage) {
+	a.pendingMu.Lock()
+	copied := message
+	a.pending = &copied
+	a.pendingMu.Unlock()
+	a.logger.Info("remote clipboard cached (auto_apply disabled); trigger paste to apply",
+		"type", message.Type, "from", message.DeviceID, "token", message.Token, "files", len(message.Files))
+	clipboard.NotifyPendingItem(describePending(message))
+}
+
+// PendingDescription describes the pending item for the `status` command.
+func (a *Agent) PendingDescription() string {
+	a.pendingMu.Lock()
+	defer a.pendingMu.Unlock()
+	if a.pending == nil {
+		return "no pending remote clipboard item"
+	}
+	return describePending(*a.pending)
+}
+
+func describePending(message protocol.ClipboardUpdateMessage) string {
+	switch message.Type {
+	case protocol.TypeText:
+		return fmt.Sprintf("text from %s (%d chars)", message.DeviceID, len([]rune(message.Text)))
+	case protocol.TypeFile:
+		names := make([]string, 0, len(message.Files))
+		for _, file := range message.Files {
+			names = append(names, file.Name)
+		}
+		return fmt.Sprintf("%d file(s) from %s: %s", len(message.Files), message.DeviceID, strings.Join(names, ", "))
+	case protocol.TypeImage:
+		if message.Image != nil {
+			return fmt.Sprintf("image from %s (%s, %d bytes)", message.DeviceID, message.Image.MIME, message.Image.Size)
+		}
+		return fmt.Sprintf("image from %s", message.DeviceID)
+	case protocol.TypeRaw:
+		return fmt.Sprintf("native payload from %s: %s", message.DeviceID, strings.Join(message.NativeFormats, ", "))
+	default:
+		return fmt.Sprintf("%s from %s", message.Type, message.DeviceID)
+	}
+}
+
+// ApplyPending writes the pending remote item to the local clipboard. This is
+// the on-demand part of the "metadata sync + fetch on paste" model.
+func (a *Agent) ApplyPending() error {
+	a.pendingMu.Lock()
+	message := a.pending
+	a.pending = nil
+	a.pendingMu.Unlock()
+	if message == nil {
+		return fmt.Errorf("no pending remote clipboard item")
+	}
+	var err error
+	switch message.Type {
+	case protocol.TypeText:
+		err = a.applyRemoteText(*message)
+	case protocol.TypeFile:
+		err = a.applyRemoteFiles(*message)
+	case protocol.TypeImage:
+		err = a.applyRemoteImage(*message)
+	default:
+		err = fmt.Errorf("pending item type %s cannot be applied yet", message.Type)
+	}
+	if err != nil {
+		return err
+	}
+	a.logger.Info("pending remote clipboard applied on demand", "type", message.Type, "from", message.DeviceID)
+	return nil
 }
 
 // keepLocalContent reports whether the local clipboard holds a rich application

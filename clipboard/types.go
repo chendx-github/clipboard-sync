@@ -56,6 +56,35 @@ type LocalContentGuard interface {
 	LocalContentProtected() bool
 }
 
+var pendingNotifier func(string)
+var triggerHandler func()
+
+// SetTriggerHandler installs the callback invoked by the paste trigger (the
+// Windows Ctrl+Alt+V hotkey). Other platforms trigger through `agent paste`.
+func SetTriggerHandler(fn func()) {
+	triggerHandler = fn
+}
+
+func invokeTrigger() {
+	if triggerHandler != nil {
+		go triggerHandler()
+	}
+}
+
+// SetPendingNotifier installs a callback used to tell the user that a remote
+// clipboard item is waiting (tray balloon, overlay, ...). Backends may install
+// one; without it the notification is simply skipped.
+func SetPendingNotifier(fn func(string)) {
+	pendingNotifier = fn
+}
+
+// NotifyPendingItem informs the user that a remote clipboard item is pending.
+func NotifyPendingItem(description string) {
+	if pendingNotifier != nil {
+		pendingNotifier(description)
+	}
+}
+
 // NativeFormatReporter is implemented by clipboards that can describe the
 // native clipboard formats of the last read, e.g. ["CF_UNICODETEXT", "HTML Format"].
 type NativeFormatReporter interface {

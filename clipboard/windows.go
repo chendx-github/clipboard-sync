@@ -26,6 +26,12 @@ import (
 )
 
 const (
+	wmHotKey      = 0x0312
+	modAlt        = 0x0001
+	modControl    = 0x0002
+	modShift      = 0x0004
+	hotkeyPasteID = 1
+
 	cfUnicodeText = 13
 	cfHDrop       = 15
 	cfBitmap      = 2
@@ -56,6 +62,7 @@ var (
 	procAddClipboardFormat     = user32.NewProc("RegisterClipboardFormatW")
 	procEnumClipboardFormats   = user32.NewProc("EnumClipboardFormats")
 	procGetClipboardFormatName = user32.NewProc("GetClipboardFormatNameW")
+	procRegisterHotKeyProc     = user32.NewProc("RegisterHotKey")
 	procAddClipboardListen     = user32.NewProc("AddClipboardFormatListener")
 	procCreateWindowEx         = user32.NewProc("CreateWindowExW")
 	procDefWindowProc          = user32.NewProc("DefWindowProcW")
@@ -526,8 +533,8 @@ func runClipboardMessageWindow() {
 	clipboardOwnerMu.Unlock()
 	if ret, _, err := procAddClipboardListen.Call(hwnd); ret == 0 {
 		slog.Error("windows clipboard watcher: AddClipboardFormatListener failed; falling back to polling", "error", err)
-		return
 	}
+	registerPasteHotkey(hwnd)
 	var msg windowMessage
 	for {
 		ret, _, _ := procGetMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
@@ -550,6 +557,12 @@ func clipboardWndProc(hwnd uintptr, msg uint32, wParam uintptr, lParam uintptr) 
 			case notify <- struct{}{}:
 			default:
 			}
+		}
+		return 0
+	case wmHotKey:
+		if uint32(wParam) == hotkeyPasteID {
+			slog.Info("paste hotkey pressed (Ctrl+Alt+V)")
+			invokeTrigger()
 		}
 		return 0
 	case wmRenderFmt:
@@ -652,6 +665,38 @@ func (c *windowsClipboard) NativeFormats() []string {
 
 // clipboardFormatNames lists the format names currently on the clipboard.
 // Callers must hold the clipboard open. No format data is rendered.
+// pasteHotkeyCandidates are tried in order; the first one the OS accepts wins.
+// Ctrl+Alt+V is often taken by other global-hotkey apps (IMEs, screenshots).
+var pasteHotkeyCandidates = []struct {
+	name string
+	mod  uint32
+	vk   uint32
+}{
+	{"Ctrl+Alt+V", modControl | modAlt, 0x56},
+	{"Ctrl+Shift+V", modControl | modShift, 0x56},
+	{"Alt+Shift+V", modAlt | modShift, 0x56},
+	{"Ctrl+Alt+C", modControl | modAlt, 0x43},
+	{"Ctrl+Alt+X", modControl | modAlt, 0x58},
+}
+
+var registeredPasteHotkey string
+
+func registerPasteHotkey(hwnd uintptr) {
+	for _, candidate := range pasteHotkeyCandidates {
+		if ret, _, _ := procRegisterHotKeyProc.Call(hwnd, hotkeyPasteID, uintptr(candidate.mod), uintptr(candidate.vk)); ret != 0 {
+			registeredPasteHotkey = candidate.name
+			slog.Info("paste trigger registered", "hotkey", candidate.name)
+			return
+		}
+	}
+	slog.Warn("no paste hotkey could be registered; use `agent paste` to apply pending content")
+}
+
+// PasteHotkey reports the hotkey that was successfully registered (empty if none).
+func PasteHotkey() string {
+	return registeredPasteHotkey
+}
+
 func clipboardFormatNames() []string {
 	var names []string
 	format := uint32(0)

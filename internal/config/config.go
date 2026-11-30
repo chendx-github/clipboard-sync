@@ -21,6 +21,15 @@ type Config struct {
 	MountDir            string `yaml:"mount_dir"`
 	LogLevel            string `yaml:"log_level"`
 	ClipboardFileFormat string `yaml:"clipboard_file_format"`
+	// AutoApply controls whether remote clipboard content is written to the local
+	// clipboard the moment it arrives. When false (default) only metadata is
+	// kept and the content is applied on demand via the paste trigger (Windows
+	// Ctrl+Alt+V hotkey or `agent paste`), so syncing never overwrites what the
+	// user is working with.
+	AutoApply bool `yaml:"auto_apply"`
+	// ControlAddr is the loopback address the running agent listens on for
+	// paste/status commands.
+	ControlAddr string `yaml:"control_addr"`
 }
 
 func Load(path string) (Config, error) {
@@ -69,6 +78,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.ClipboardFileFormat == "" {
 		cfg.ClipboardFileFormat = "uri-list"
+	}
+	if cfg.ControlAddr == "" {
+		cfg.ControlAddr = "127.0.0.1:17890"
 	}
 }
 
