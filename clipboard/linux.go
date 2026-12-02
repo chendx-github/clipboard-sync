@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,6 +26,26 @@ type linuxClipboard struct {
 	// nativeFormats caches the clipboard targets of the last read so the update
 	// message can advertise what the source actually had.
 	nativeFormats []string
+	// x11 owns the CLIPBOARD selection directly (see x11owner_linux.go). xclip
+	// cannot advertise "text/uri-list", which broke file paste in KDE/Dolphin.
+	x11 *x11SelectionOwner
+}
+
+// ensureX11Owner lazily creates the X11 selection owner used for file lists.
+func (c *linuxClipboard) ensureX11Owner() *x11SelectionOwner {
+	if c.backend != backendXclip {
+		return nil
+	}
+	if c.x11 != nil {
+		return c.x11
+	}
+	owner, err := newX11SelectionOwner()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "clipboard-sync: x11 selection owner unavailable, falling back to xclip: %v\n", err)
+		return nil
+	}
+	c.x11 = owner
+	return owner
 }
 
 // NativeFormats implements clipboard.NativeFormatReporter.
@@ -49,7 +68,6 @@ const (
 const (
 	clipboardQueryTimeout   = 3 * time.Second
 	clipboardPayloadTimeout = 20 * time.Second
-	clipboardWriteTimeout   = 15 * time.Second
 )
 
 func runClipboardCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
@@ -62,17 +80,17 @@ func runClipboardCommand(timeout time.Duration, name string, args ...string) ([]
 	return out, err
 }
 
-func runClipboardWrite(timeout time.Duration, name string, args []string, stdin io.Reader) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin = stdin
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("clipboard command %s %s timed out after %s", name, strings.Join(args, " "), timeout)
-		}
+// startClipboardOwner launches the helper that owns the selection (xclip /
+// wl-copy). It deliberately has NO timeout: these processes must stay alive for
+// as long as the clipboard content is needed, and killing them after a few
+// seconds made file/image content silently vanish from the clipboard.
+func startClipboardOwner(name string, args []string, data []byte) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdin = bytes.NewReader(data)
+	if err := cmd.Start(); err != nil {
 		return err
 	}
+	go func() { _ = cmd.Wait() }()
 	return nil
 }
 
@@ -369,15 +387,45 @@ func (c *linuxClipboard) writeFiles(files []string) error {
 	}
 	mime, payload := fileClipboardPayload(c.fileFormat, files)
 	if c.backend == backendWayland {
-		if err := runClipboardWrite(clipboardWriteTimeout, "wl-copy", []string{"--type", mime}, strings.NewReader(payload)); err != nil {
+		if err := startClipboardOwner("wl-copy", []string{"--type", mime}, []byte(payload)); err != nil {
 			return fmt.Errorf("write file clipboard %s: %w", mime, err)
 		}
 		return nil
 	}
-	if err := runClipboardWrite(clipboardWriteTimeout, "xclip", []string{"-selection", "clipboard", "-t", mime}, strings.NewReader(payload)); err != nil {
+	if owner := c.ensureX11Owner(); owner != nil {
+		// Serve every target a file manager may ask for: the exact ICCCM atom
+		// "text/uri-list", the GNOME flavour, and text fallbacks so that pasting
+		// into a text field still yields something sensible.
+		uris := strings.Join(fileURIs(files), "\n") + "\n"
+		targets := map[string][]byte{
+			"text/uri-list":            []byte(uris),
+			"text/plain":               []byte(uris),
+			"text/plain;charset=utf-8": []byte(uris),
+			"UTF8_STRING":              []byte(uris),
+			"STRING":                   []byte(uris),
+		}
+		targets[mime] = []byte(payload)
+		if mime != "text/uri-list" {
+			targets["text/uri-list"] = []byte(uris)
+		}
+		if err := owner.set(targets); err != nil {
+			fmt.Fprintf(os.Stderr, "clipboard-sync: x11 selection write failed, falling back to xclip: %v\n", err)
+		} else {
+			return nil
+		}
+	}
+	if err := startClipboardOwner("xclip", []string{"-selection", "clipboard", "-t", mime}, []byte(payload)); err != nil {
 		return fmt.Errorf("write file clipboard %s: %w", mime, err)
 	}
 	return nil
+}
+
+func fileURIs(files []string) []string {
+	uris := make([]string, 0, len(files))
+	for _, path := range files {
+		uris = append(uris, pathToFileURI(path))
+	}
+	return uris
 }
 
 func fileClipboardPayload(fileFormat string, files []string) (string, string) {
@@ -445,12 +493,12 @@ func (c *linuxClipboard) writeImage(image []byte, mime string) error {
 		mime = "image/png"
 	}
 	if c.backend == backendWayland {
-		if err := runClipboardWrite(clipboardWriteTimeout, "wl-copy", []string{"--type", mime}, bytes.NewReader(image)); err != nil {
+		if err := startClipboardOwner("wl-copy", []string{"--type", mime}, image); err != nil {
 			return fmt.Errorf("write wayland image: %w", err)
 		}
 		return nil
 	}
-	if err := runClipboardWrite(clipboardWriteTimeout, "xclip", []string{"-selection", "clipboard", "-t", mime}, bytes.NewReader(image)); err != nil {
+	if err := startClipboardOwner("xclip", []string{"-selection", "clipboard", "-t", mime}, image); err != nil {
 		return fmt.Errorf("write xclip image: %w", err)
 	}
 	return nil

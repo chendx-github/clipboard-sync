@@ -37,7 +37,8 @@
 - 剪贴板内容默认不进入后台剪贴板管理器与云剪贴板历史（Windows）
 - NATS 断连后自动持续重连
 - Linux FUSE 挂载异常后自动尝试恢复
-- Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆
+- Linux 剪贴板命令带硬超时，卡住的剪贴板属主不会让 Agent 静默停摆（但持有 selection 的写入进程不会被超时杀掉）
+- Linux 端自带 X11 selection owner，按 ICCCM 同时提供 `text/uri-list` / `text/plain` 等目标，文件粘贴在 Dolphin 等 KDE 文件管理器中可用
 - Windows 单实例保护，避免重复启动两个 Agent 抢剪贴板
 - 默认自动同步（`auto_apply: true`）：文本/图片/文件到达即写入剪贴板，复制完就能直接粘贴
 - 可选"按需粘贴"模式（`auto_apply: false`）：只同步元数据，用 Windows 热键或 `agent paste` 显式取用；`agent paste -cmd status` 查看待粘贴内容
@@ -290,6 +291,15 @@ max_pending: 268435456   # 256 MiB；默认 64 MiB 在 1 MiB 分块快速传大�
 
 - X11 安装 `xclip`。
 - Wayland 安装 `wl-clipboard`，并确认 `wl-copy` / `wl-paste` 在 `PATH` 中。
+
+### Linux 粘贴远程文件提示无效/无法粘贴（Dolphin 等）
+
+- 旧实现用 `xclip` 写 `text/uri-list`，而 **xclip 对恰好叫 `text/uri-list` 的目标有特殊处理**，实际只挂出 `text/plain` 等文本目标，文件管理器因此拿不到文件列表。现在 agent 自己持有 X11 `CLIPBOARD` selection，直接按 ICCCM 提供 `text/uri-list`（以及 `text/plain` 回退），可以这样验证：
+  ```bash
+  xclip -selection clipboard -t TARGETS -o   # 应包含 text/uri-list
+  xclip -selection clipboard -t text/uri-list -o
+  ```
+- 早期版本还有个坑：写入用的 `xclip` 被 15 秒超时杀掉，剪贴板内容会在 15 秒后消失；现在 selection owner 常驻，内容在被替换前一直有效。
 
 ### Linux 无法粘贴远程文件
 
